@@ -13,13 +13,30 @@ we use [pydantic](https://pydantic-docs.helpmanual.io/) and
 
 
 #### Key Packages
+* [PyTorch](https://pytorch.org/) `1.13.1`, machine learning framework based on the Torch library
 * [BoTorch](https://botorch.org/) `0.6.0`, a framework for Bayesian Optimization in PyTorch
+* [pandas](https://pandas.pydata.org/) `1.3.5`, open source data analysis and manipulation tool
 * [Ax](https://ax.dev/) `0.2.3`, a platform for managing and optimizing experiments
 * [Hummingbird](https://microsoft.github.io/hummingbird/index.html) `0.4.3`, a library for compiling traditional ML models into tensor computations
+* [scikit-learn](https://scikit-learn.org/) `1.0.2`, a Python module for machine learning built on top of SciPy
+* [NumPy](https://numpy.org/) `1.21.6`, the primary array programming library for the Python language
+* [SciPy](https://scipy.org/) `1.7.3`, an open-source software for mathematics, science, and engineering
 
 These packages and all other required packages are specified in the `requirements.txt` and 
 can thus be conveniently installed via `pip install --user -r requirements.txt` in case a normal
 installation is desired. However, we recommend the containerized approach, as described next.
+
+#### Hardware Characteristics
+
+For the experiments described in the paper, we had access to a machine equipped with a GPU, which helped us to conduct
+all the various experiments in a shorter period of time. It had the following characteristics:
+
+| Resource  | Details                                      |
+|:---------:|----------------------------------------------|
+|    CPU    | Intel(R) Xeon(R) Silver 4208 CPU @ 2.10GHz   |
+|  vCores   | 8                                            |
+|  Memory   | 45 GB RAM                                    |
+|    GPU    | 1 x NVIDIA Quadro RTX 5000 (16 GB memory)    |
 
 #### Containerization
 
@@ -117,7 +134,7 @@ Note that running the analysis requires the completion of all aforementioned ste
 
 ### Concluding Remarks
 
-In our experiments, we had access to a rather modern machine equipped with a GPU (details are described in the paper).
+In our experiments, we had access to a rather modern machine equipped with a GPU.
 The experiment execution still required some time (see sections above).
 Now, with the execution taking place in a docker container, possibly on less sophisticated hardware,
 the indicated execution times might be prolonged.

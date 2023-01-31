@@ -1,5 +1,6 @@
 import dataclasses
-from typing import List, Union, Type
+from builtins import Exception
+from typing import List, Union, Type, Optional
 
 from ax.core.search_space import SearchSpaceDigest
 from ax.models.torch.botorch_modular.surrogate import Surrogate
@@ -12,9 +13,24 @@ from botorch.models import ModelListGP
 from botorch.utils.containers import TrainingData
 from gpytorch.mlls import SumMarginalLogLikelihood
 
+from classes.processed_workload import ProcessedWorkloadModel
 from classes.workload_dataset import WorkloadTask
 from optimization.methods.baselines.utils_arrow import ArrowModel
 from optimization.methods.baselines.utils_cherrypick import CherryPickModel
+
+
+class RankingWeightsError(Exception):
+    """Can happen if not enough profiled samples and in the repository are not enough candidates."""
+    def __init__(self, *args, **kwargs):
+        super().__init__("Base-model is undefined + no support models found! "
+                         "Most likely reason: Emulated data repository is incomplete!")
+
+
+class TaskSelectionError(Exception):
+    """Can happen if less suitable candidates are in repository than requested."""
+    def __init__(self, *args, **kwargs):
+        super().__init__("Could not select as many support tasks as requested! "
+                         "Most likely reason: You are too greedy / the repository has a problem!")
 
 
 class CustomModelListGP(ModelListGP):
@@ -66,8 +82,10 @@ def construct_custom_inputs_qNEI(*args, **kwargs):
 class AbstractSelectionStrategy:
     def __init__(self):
         self.selected_tasks: List[WorkloadTask] = []
+        self.full_task: Optional[WorkloadTask] = None
 
-    def get_prior_tasks(self, *args, **kwargs):
+    def get_prior_tasks(self, workload_task: WorkloadTask,
+                        ref_workloads: Optional[List[ProcessedWorkloadModel]] = None):
         raise NotImplementedError
 
     def min_required_profilings(self) -> int:
@@ -89,6 +107,3 @@ def get_fitted_karasu_model(train_X: list, train_Y: list, train_Yvar: list, arro
         mll = SumMarginalLogLikelihood(model.likelihood, model).to(train_X[0])
         fit_gpytorch_model(mll)
     return model
-
-
-

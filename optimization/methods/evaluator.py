@@ -11,6 +11,15 @@ class EvaluatorBO:
         self.workloads: List[ProcessedWorkloadModel] = workloads
         self.features: List[List[Union[int, float, str]]] = [self.embedder.vectorize(w) for w in self.workloads]
         self.opt_type: str = opt_type
+        self.update_features(embedder)
+
+    def update_features(self, embedder: EmbedderBO):
+        self.embedder = embedder
+        self.features: List[List[Union[int, float, str]]] = [self.embedder.vectorize(w) for w in self.workloads]
+        # assert unique encoding for each workload
+        num_encodings: int = len([list(x) for x in set(tuple(x) for x in self.features)])
+        num_workloads: int = len(self.workloads)
+        assert num_encodings == num_workloads, "Workloads are not uniquely encoded!"
 
     @staticmethod
     def cost_transform(workload: ProcessedWorkloadModel) -> float:

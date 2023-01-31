@@ -6,62 +6,60 @@ from pydantic import BaseModel
 from classes.processed_workload import ProcessedWorkloadModel
 from classes.raw_workload import BaseInformationModel
 from preparation.loader import load_data
-from preparation.loader_scout import _machine_name_to_power_characteristics, _resolve_costs
 
 
 class WorkloadTask(BaseInformationModel):
     workloads: List[ProcessedWorkloadModel]
-    is_complete: bool
     percentile: Optional[int] = None
     iteration: Optional[int] = None
     runtime_target: Optional[float] = None
 
     @property
     def identifier(self):
-        return f"task(framework={self.framework_name}, algorithm={self.algorithm_name}, dataset={self.dataset_name})"
+        return f"workloadtask(origin={self.origin_name}, framework={self.framework_name}, " \
+               f"algorithm={self.algorithm_name}, dataset={self.dataset_name})"
+
+    @property
+    def extended_identifier(self):
+        assert all([getattr(self, k) is not None for k in ["percentile", "iteration", "runtime_target"]]),\
+            "Extended Identifier can not be generated!"
+
+        extension: str = ", ".join([f"{k}={getattr(self, k)}" for k in ["percentile", "iteration", "runtime_target"]])
+        return f"{self.identifier}({extension})"
 
     @classmethod
     def create(cls, workloads: List[ProcessedWorkloadModel], percentile: Optional[int] = None,
                iteration: Optional[int] = None, runtime_target: Optional[float] = None):
         return cls(workloads=workloads,
+                   origin_name=workloads[0].origin_name,
                    framework_name=workloads[0].framework_name,
                    algorithm_name=workloads[0].algorithm_name,
                    dataset_name=workloads[0].dataset_name,
-                   is_complete=len(workloads) == 9 or len(workloads) == 69,
                    percentile=percentile,
                    iteration=iteration,
                    runtime_target=runtime_target)
 
-    @staticmethod
-    def lower_cost_bound(runtime: float, *args, **kwargs):
-        cost: float = _resolve_costs("R4XXL", 48, runtime)
-        return ProcessedWorkloadModel.construct(cost=cost, runtime=runtime)
-
-    @staticmethod
-    def lower_energy_bound(runtime: float, *args, **kwargs):
-        _, p_max = _machine_name_to_power_characteristics("R4XXL")
-        energy: float = p_max * runtime / 3600
-        return ProcessedWorkloadModel.construct(energy=energy, runtime=runtime)
-
 
 class WorkloadDataset(BaseModel):
     workloads: List[ProcessedWorkloadModel]
-    workload_tasks: Dict[Tuple[str, str, str], WorkloadTask]
+    workload_tasks: Dict[Tuple[str, str, str, str], WorkloadTask]
 
     @classmethod
-    def create_scout_dataset(cls, scope: str, **kwargs):
-        all_workloads: List[ProcessedWorkloadModel] = load_data(scope, **kwargs)
+    def create_dataset(cls, origin: str, **kwargs):
+        all_workloads: List[ProcessedWorkloadModel] = load_data(origin, **kwargs)
 
-        def filter_dataset(f_name: str, alg_name: str, data_name: str):
+        def filter_dataset(o_name: str, f_name: str, alg_name: str, data_name: str):
             return [w for w in all_workloads
-                    if w.framework_name == f_name
+                    if w.origin_name == o_name
+                    and w.framework_name == f_name
                     and w.algorithm_name == alg_name
                     and w.dataset_name == data_name]
 
         workload_tasks: Dict[Tuple[str, str, str], WorkloadTask] = {}
-        for tup in list(set([(w.framework_name, w.algorithm_name, w.dataset_name) for w in all_workloads])):
+        for tup in list(
+                set([(w.origin_name, w.framework_name, w.algorithm_name, w.dataset_name) for w in all_workloads])):
             filtered_workloads = filter_dataset(*tup)
-            if len(filtered_workloads):
+            if len(filtered_workloads) and sum([w.completed for w in filtered_workloads]) >= 3:
                 task = WorkloadTask.create(filtered_workloads)
                 workload_tasks[tup] = task
 

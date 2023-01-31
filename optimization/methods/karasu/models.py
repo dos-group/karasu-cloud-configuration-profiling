@@ -1,4 +1,6 @@
+import copy
 import logging
+import random
 from typing import List, Optional, Dict
 
 import torch
@@ -12,10 +14,11 @@ from gpytorch.likelihoods import LikelihoodList
 from gpytorch.models import GP
 
 from classes.processed_workload import ProcessedWorkloadModel
+from classes.workload_dataset import WorkloadTask
 from optimization.methods.baselines.utils_arrow import get_arrow_metrics, ArrowModel
 from optimization.methods.baselines.utils_cherrypick import CherryPickModel
 from optimization.methods.karasu.common import get_fitted_karasu_model, CustomModelListGP, AbstractSelectionStrategy, \
-    CustomqNoisyExpectedImprovement, CustomqNoisyExpectedHypervolumeImprovement
+    CustomqNoisyExpectedImprovement, CustomqNoisyExpectedHypervolumeImprovement, RankingWeightsError
 
 
 class TASKModel1(CustomModelListGP):
@@ -39,8 +42,7 @@ class TASKModel1(CustomModelListGP):
                                         refit=kwargs.get("refit", True),
                                         normalize=kwargs.get("normalize", True))
 
-        logging.info(f"TASK model (opt_class={opt_class}) obtained with {len(profiled_workloads)} samples... "
-                     f"[{kwargs['task'].identifier}]")
+        logging.info(f"TASK model (opt_class={opt_class}) obtained with {len(profiled_workloads)} samples...")
         return {"model": model}
 
     def __init__(self, model: CustomModelListGP):
@@ -56,8 +58,8 @@ class RGPEModel1(GP, GPyTorchModel):
 
     @staticmethod
     def compute_ranking_loss(f_samps, target_y):
-        def roll_col(X, shift):
-            return torch.cat((X[..., -shift:], X[..., :-shift]), dim=-1)
+        def roll_col(my_x, my_shift):
+            return torch.cat([my_x[..., -my_shift:], my_x[..., :-my_shift]], dim=-1)
 
         n = target_y.shape[0]
         if f_samps.ndim == 3:
@@ -125,47 +127,38 @@ class RGPEModel1(GP, GPyTorchModel):
             if not len(tensor_list):
                 return torch.tensor([]).reshape(1, -1)
 
-            t_tensor: torch.Tensor = torch.stack(tensor_list)
-            # compute best model (minimum ranking loss) for each sample
-            min_indices_tensor = torch.nonzero(t_tensor == torch.amin(t_tensor, dim=0, keepdim=True), as_tuple=False)
-            min_indices_tensor = min_indices_tensor[torch.randperm(min_indices_tensor.shape[0])]
-            min_indices_tensor = min_indices_tensor[min_indices_tensor[:, -1].sort()[1]]
-            # select first occurrence of each "sample"
-            # ref: (https://discuss.pytorch.org/t/first-occurrence-of-unique-values-in-a-tensor/81100/2)
-            unique, inverse = torch.unique_consecutive(min_indices_tensor[:, -1], return_inverse=True)
-            perm = torch.arange(inverse.size(0)).to(inverse)
-            inverse, perm = inverse.flip([0]), perm.flip([0])
-            perm = inverse.new_empty(unique.size(0)).scatter_(0, inverse, perm)
-            # If the argmin is not unique, the weight is given to the target model if it is part of the tie,
-            # otherwise the tie is broken randomly
-            best_models = min_indices_tensor[perm][:, 0]
-            if target_model is not None:
-                # whenever target model is best, override previously randomly selected min-idx-value
-                target_best = torch.argmin(t_tensor, dim=0)
-                best_models[target_best == 0] = 0
+            t_tensor: torch.Tensor = torch.stack(tensor_list).to(torch.double)
 
-            # compute proportion of samples for which each model is best
-            proportions = best_models.bincount(minlength=t_tensor.shape[0]).type_as(t_tensor) / t_tensor.shape[1]
-            # prevent weight dilution, according to RGPE-paper
-            if target_model is not None:
-                t_tensor = t_tensor.to(torch.double)
-                # get 95th percentile of target model (target model is first row)
-                target_95th_perc = torch.quantile(t_tensor[0, :], 0.95, dim=-1)
-                # get median of all models
-                all_50_th_perc = torch.quantile(t_tensor, 0.5, dim=-1)
-                # we discard models where median > 95th percentile of target model
-                proportions[all_50_th_perc > target_95th_perc] = 0
-                # re-normalize
-                proportions /= proportions.sum()
+            # perform model pruning to prevent weight dilution (RGPE v4)
+            alpha: float = 0.0
+            number_of_function_evaluations: float = 20.0
+            t_tensor_max = torch.amax(t_tensor)
+            for i in range(len(base_models)):
+                better_than_target = torch.sum(t_tensor[i, :] < t_tensor[-1, :])
+                worse_than_target = torch.sum(t_tensor[i, :] >= t_tensor[-1, :])
+                correction_term = alpha * (better_than_target + worse_than_target)
+                proba_keep = better_than_target / (better_than_target + worse_than_target + correction_term)
+                proba_keep = proba_keep * (1 - training_data.Xs[0].shape[-2] / number_of_function_evaluations)
+                r = random.random()
+                if r > proba_keep:
+                    t_tensor[i, :] = t_tensor_max * 2 + 1
+
+            # compute best model (minimum ranking loss) for each sample
+            best_models = torch.zeros_like(t_tensor)
+            # in case of tie: distribute the weight fairly among all participants of the tie (RGPE v4)
+            minima = torch.amin(t_tensor, dim=0)
+            assert len(minima) == num_samples
+            # Compute boolean mask of minimum values
+            min_mask = t_tensor == minima
+            row_indices, col_indices = min_mask.nonzero(as_tuple=True)
+            # Count number of occurrences of minimum value for each column, compute weight for each minimum value
+            best_models[row_indices, col_indices] = (1.0 / torch.sum(min_mask, dim=0, dtype=t_tensor.dtype))[col_indices]
+            best_models = best_models.sum(dim=-1)
+            # Compute proportion of samples for which each model is best
+            proportions = best_models / t_tensor.shape[1]
             return proportions.reshape(1, -1)
 
-        if target_model is not None:
-            # compute ranking loss for target model using LOOCV
-            target_f_samps = RGPEModel1.get_target_model_loocv_sample_preds(training_data, arrow_metrics,
-                                                                            target_model, num_samples)
-            compute_and_append(target_f_samps)
-
-        # compute ranking loss for each base model
+        # compute ranking loss for each base model (RGPE v1)
         for task in range(len(base_models)):
             model = base_models[task]
             # compute posterior over training points for target task
@@ -173,6 +166,11 @@ class RGPEModel1(GP, GPyTorchModel):
             sampler = SobolQMCNormalSampler(num_samples=num_samples)
             base_f_samps = sampler(posterior).squeeze(-1)
             compute_and_append(base_f_samps)
+
+        # compute ranking loss for target model using LOOCV (RGPE v1)
+        target_f_samps = RGPEModel1.get_target_model_loocv_sample_preds(training_data, arrow_metrics,
+                                                                        target_model, num_samples)
+        compute_and_append(target_f_samps)
 
         # numObjectives x numModels
         rank_weights = torch.cat([count_and_weight(rl) for rl in ranking_losses], dim=0).to(training_data.Xs[0])
@@ -184,17 +182,24 @@ class RGPEModel1(GP, GPyTorchModel):
         profiled_workloads: List[ProcessedWorkloadModel] = kwargs["profiled_workloads"]
         profiled_workloads = [w for w in profiled_workloads if not w.abandon]
         opt_class: str = kwargs["opt_class"]
+        runtime_target: float = kwargs["runtime_target"]
 
         num_posterior_samples = kwargs["num_posterior_samples"]
         selection_strategy: AbstractSelectionStrategy = kwargs["selection_strategy"]
 
-        prior_tasks, root_scaler = selection_strategy.get_prior_tasks(profiled_workloads)
+        workload_task: WorkloadTask = WorkloadTask.create(copy.deepcopy(profiled_workloads),
+                                                          percentile=selection_strategy.full_task.percentile,
+                                                          iteration=selection_strategy.full_task.iteration,
+                                                          runtime_target=runtime_target)
+        prior_tasks, root_scaler, _ = selection_strategy.get_prior_tasks(workload_task, None)
         arrow_metrics, _ = get_arrow_metrics(profiled_workloads, root_scaler=root_scaler)
         arrow_metrics = arrow_metrics.to(training_data.Xs[0])
         arrow_metrics = [arrow_metrics] * len(training_data.Xs)
 
         task: Optional[CustomModelListGP] = None
-        if len(profiled_workloads) >= 3:
+        model_list: list = list(prior_tasks)
+        rank_weights: torch.Tensor = torch.ones(len(model_list), len(training_data.Xs)) / len(model_list)
+        if len(profiled_workloads) > 1:
             task = get_fitted_karasu_model(training_data.Xs, training_data.Ys, training_data.Yvars,
                                            arrow_metrics,
                                            ArrowModel if kwargs["opt_class"] == "Arrow" else CherryPickModel,
@@ -202,24 +207,24 @@ class RGPEModel1(GP, GPyTorchModel):
                                            refit=kwargs.get("refit", True),
                                            normalize=kwargs.get("normalize", True))
 
-        rank_weights: torch.Tensor = RGPEModel1.compute_rank_weights(
-            training_data,
-            arrow_metrics,
-            prior_tasks,
-            task,
-            num_posterior_samples,
-        )
+            model_list += [task]
+            rank_weights = torch.ones(len(model_list), len(training_data.Xs)) / len(model_list)
+            if len(profiled_workloads) >= 3:
+                rank_weights = RGPEModel1.compute_rank_weights(
+                    training_data,
+                    arrow_metrics,
+                    prior_tasks,
+                    task,
+                    num_posterior_samples
+                )
 
         if torch.numel(rank_weights) == 0:
-            raise ValueError("Base-model is undefined + no support models found! "
-                             "Most likely reason: Emulated data repository is incomplete!")
+            raise RankingWeightsError()
 
         logging.info(f"RGPE model (opt_class={opt_class}) obtained with {len(profiled_workloads)} samples, "
-                     f"{len(prior_tasks)} prior tasks... "
-                     f"[{kwargs['task'].identifier}]")
+                     f"{len(prior_tasks)} prior tasks...")
 
-        task_list = prior_tasks if task is None else prior_tasks + [task]
-        return {"models": task_list, "weights": rank_weights, "target_task": task}
+        return {"models": model_list, "weights": rank_weights.to(training_data.Xs[0]), "target_task": task}
 
     def __init__(self, models: List[CustomModelListGP], weights: torch.Tensor,
                  target_task: Optional[CustomModelListGP]):
@@ -228,12 +233,13 @@ class RGPEModel1(GP, GPyTorchModel):
         self.weights: torch.Tensor = weights
         self.target_task: Optional[CustomModelListGP] = target_task
         self.likelihood = LikelihoodList(*[m.likelihood for m in models])
+        self.variance_mode: str = "target"
         self.to(weights)
 
     def forward(self, x):
-
-        weighted_means = []
-        weighted_covars = []
+        """New implementation, significantly more efficient."""
+        weighted_means_list = []
+        weighted_covars_list = []
 
         x = x.unsqueeze(-3) if x.ndim == 2 else x
         sample_count: int = x.size()[-2]
@@ -246,42 +252,42 @@ class RGPEModel1(GP, GPyTorchModel):
         # re-normalize
         all_weights = all_weights / all_weights.sum(dim=0, keepdim=True)
 
-        for model, weight_tensor in zip(self.models, all_weights):
+        for raw_idx, (model, weight_tensor) in enumerate(zip(self.models, all_weights)):
             posterior = model.posterior(x)
             posterior_mean = posterior.mean
             posterior_cov = posterior.mvn.covariance_matrix
 
-            for idx, (gp_model, weight) in enumerate(zip(model.custom_models, weight_tensor)):
+            c_y_std_list, c_y_mean_list = zip(*[(m.custom_y_std, m.custom_y_mean) for m in model.custom_models])
+            c_y_std, c_y_mean = torch.cat(c_y_std_list, -1), torch.cat(c_y_mean_list, -1)
 
-                if weight.item() == 0:
-                    continue
+            # small modifications to weight tensor and custom y-std so that transformation works
+            m_weight_tensor = weight_tensor.repeat_interleave(sample_count)
+            m_c_y_std = c_y_std.repeat_interleave(sample_count)
+            weighted_weights = m_weight_tensor.unsqueeze(-1) * m_weight_tensor.unsqueeze(-2) * torch.pow(m_c_y_std, 2)
 
-                mean_slice = idx
-                cov_slice = torch.tensor(list(range(idx * sample_count, (idx + 1) * sample_count)))
+            if self.target_task is None:
+                weighted_mean = ((posterior_mean * c_y_std) + c_y_mean) * weight_tensor.reshape(c_y_mean.shape)
+                weighted_cov = posterior_cov * weighted_weights.unsqueeze(-3)
+            else:
+                weighted_mean = posterior_mean * weight_tensor.reshape(c_y_mean.shape)
+                weighted_cov = posterior_cov * (m_weight_tensor.unsqueeze(-1) * m_weight_tensor.unsqueeze(-2))
 
-                custom_y_std = gp_model.custom_y_std.squeeze(-1)
-                custom_y_mean = gp_model.custom_y_mean.squeeze(-1)
-
-                # MEAN: unstandardize predictions + apply weight + add to list
-                tmp_posterior_mean = torch.zeros_like(posterior_mean)
-                tmp_posterior_mean[..., mean_slice] = posterior_mean[..., mean_slice]
-                tmp_posterior_mean[..., mean_slice] *= custom_y_std
-                tmp_posterior_mean[..., mean_slice] += custom_y_mean
-                tmp_posterior_mean[..., mean_slice] *= weight
-                weighted_means.append(tmp_posterior_mean)
-
-                # COV: unstandardize predictions + apply weight + add to list
-                tmp_posterior_cov = torch.zeros_like(posterior_cov)
-                tmp_posterior_cov[..., cov_slice] = posterior_cov[..., cov_slice]
-                tmp_posterior_cov[..., cov_slice] *= torch.pow(custom_y_std, 2)
-                tmp_posterior_cov[..., cov_slice] *= torch.pow(weight, 2)
-                tmp_posterior_cov = tmp_posterior_cov.unsqueeze(-3)
-                weighted_covars.append(lazify(tmp_posterior_cov))
+            weighted_means_list.append(weighted_mean)
+            if self.target_task is None or self.variance_mode == 'average':
+                weighted_covars_list.append(lazify(weighted_cov.unsqueeze(-3)))
+            elif self.variance_mode == 'target':
+                if raw_idx + 1 == len(self.models):
+                    weighted_covars_list.append(lazify(posterior_cov.unsqueeze(-3)))
 
         # set mean and covariance to be the rank-weighted sum the means and covariances of the
         # base models and target model
-        mean_x = torch.stack(weighted_means).sum(dim=0)
-        covar_x = PsdSumLazyTensor(*weighted_covars)
+        if self.target_task is None:
+            mean_x = torch.stack(weighted_means_list).sum(dim=0)
+            covar_x = PsdSumLazyTensor(*weighted_covars_list)
+        else:
+            mean_x = torch.stack(weighted_means_list).sum(dim=0) * c_y_std + c_y_mean
+            covar_x = PsdSumLazyTensor(*weighted_covars_list) * torch.pow(m_c_y_std, 2)
+
         covar_x = BlockDiagLazyTensor(covar_x, block_dim=-3)
         # try to squeeze first dimension, if possible
         mean_x = torch.atleast_2d(mean_x.squeeze(0))

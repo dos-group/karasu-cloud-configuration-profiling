@@ -53,11 +53,11 @@ run_rq3_experiment(){
 
 analysis(){
   echo "### Create plots... ###"
-  PYTHON_CMD="python /home/karasu/app/evaluation/analysis_data.py"
+  PYTHON_CMD="python /home/karasu/app/evaluation/analysis_results_rq1.py"
   docker run -it --rm $VOLUME_MOUNTS -t $IMAGE_NAME $PYTHON_CMD
-  PYTHON_CMD="python /home/karasu/app/evaluation/analysis_sim.py"
+  PYTHON_CMD="python /home/karasu/app/evaluation/analysis_results_rq2.py"
   docker run -it --rm $VOLUME_MOUNTS -t $IMAGE_NAME $PYTHON_CMD
-  PYTHON_CMD="python /home/karasu/app/evaluation/analysis_results.py"
+  PYTHON_CMD="python /home/karasu/app/evaluation/analysis_results_rq3.py"
   docker run -it --rm $VOLUME_MOUNTS -t $IMAGE_NAME $PYTHON_CMD
 }
 

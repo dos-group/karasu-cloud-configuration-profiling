@@ -5,83 +5,16 @@ import os
 import time
 from datetime import datetime, timedelta
 import pandas as pd
+import numpy as np
 from multiprocessing import Pool
 from typing import List, Dict, Callable, Optional, Tuple
 import tqdm
-import numpy as np
 
 from classes.processed_workload import ProcessedWorkloadModel
 from classes.raw_workload import DataRecordingModel, RawWorkloadModel, NodeMetricsModel
 from classes.scout_workload import ScoutConfiguration, ScoutResult, ScoutName
 from preparation.processor import process_workload
-
-root_dir: str = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-machine_name_map: Dict[str, str] = {
-    "c4.large": "C4L",
-    "c4.xlarge": "C4XL",
-    "c4.2xlarge": "C4XXL",
-    "m4.large": "M4L",
-    "m4.xlarge": "M4XL",
-    "m4.2xlarge": "M4XXL",
-    "r4.large": "R4L",
-    "r4.xlarge": "R4XL",
-    "r4.2xlarge": "R4XXL"
-}
-
-
-def _resolve_costs(name: str, num: int, runtime: float):
-    # prices according to https://calculator.aws/#/createCalculator/EC2 (10.11.2021)
-    hourly_rates: Dict[str, float] = {
-        "C4L": 0.1, "C4XL": 0.199, "C4XXL": 0.398,
-        "M4L": 0.1, "M4XL": 0.2, "M4XXL": 0.4,
-        "R4L": 0.133, "R4XL": 0.266, "R4XXL": 0.532
-    }
-    # onDemand costs
-    return num * hourly_rates[name] * (runtime / 3600)
-
-
-def _machine_name_to_power_characteristics(machine_type: str) -> Tuple[float, float]:
-    """Returns the static and maximum power usage of an EC2 instance type."""
-    try:
-        type_, size = machine_type.split("4")
-    except ValueError:
-        raise ValueError(f"Unsupported machine_type {machine_type}.")
-
-    if type_ == "M":
-        p_static = 4.2
-        p_max = 14.2
-    elif type_ == "R":
-        p_static = 5.6
-        p_max = 18.6
-    elif type_ == "C":
-        p_static = 5.1
-        p_max = 18
-    else:
-        raise ValueError(f"Unsupported machine_type {machine_type}.")
-
-    if size == "L":
-        factor = 1
-    elif size == "XL":
-        factor = 2
-    elif size == "XXL":
-        factor = 3
-    else:
-        raise ValueError(f"Unsupported machine_type {machine_type}.")
-
-    return p_static * factor, p_max * factor
-
-
-def _resolve_energy(machine_name: str, node_metrics: Dict[str, NodeMetricsModel]) -> float:
-    """Returns the workloads energy usage in Wh."""
-    p_static, p_max = _machine_name_to_power_characteristics(machine_name)
-    cpu_utilization_values: List[float] = []  # between 0 and 1
-    for node_metric in node_metrics.values():
-        for record in node_metric.cpu_busy:
-            cpu_utilization_values.append(record.value / 100)
-    power_usage_values = p_static + np.array(cpu_utilization_values) * (p_max - p_static)  # linear interpolation
-    energy_usage_values = power_usage_values * 5 / 3600  # each record covers 5 seconds
-    return float(np.sum(energy_usage_values))
+from preparation.utils import root_dir, machine_name_map, _resolve_costs, _resolve_energy
 
 
 def _extract_node_metrics(node_name: str, path_to_csv: str, workload_name: str,
@@ -111,7 +44,8 @@ def _extract_node_metrics(node_name: str, path_to_csv: str, workload_name: str,
         return res_df, (len(sub_target_df), len(res_df))
 
     date_parse_func: Callable = lambda x: datetime.strptime(x, '%Y-%m-%d %H:%M:%S')
-    df = pd.read_csv(path_to_csv, usecols=["timestamp", "cpu.%idle", "memory.%memused", "disk.%util", "network.%ifutil",
+    df = pd.read_csv(path_to_csv, usecols=["timestamp", "cpu.%idle", "memory.%memused", "disk.%util",
+                                           "network.%ifutil", "swap.%swpused", "paging.%vmeff",
                                            # some arrow metrics
                                            "cpu.%usr", "cpu.%iowait", "load.plist-sz", "memory.%commit", "disk.await"],
                      parse_dates=['timestamp'], date_parser=date_parse_func)
@@ -141,13 +75,15 @@ def _extract_node_metrics(node_name: str, path_to_csv: str, workload_name: str,
         "memory_used": _df_extract(df, lambda dff: dff["memory.%memused"].values),
         "disk_io_util": _df_extract(df, lambda dff: dff["disk.%util"].values),
         "network_util": _df_extract(df, lambda dff: dff["network.%ifutil"].values),
+        "swap_used": _df_extract(df, lambda dff: dff["swap.%swpused"].values),
+        "paging_vmeff": _df_extract(df, lambda dff: dff["paging.%vmeff"].values),
         "arrow_metrics": [
-            df["cpu.%usr"].mean(),  # CPU utilization on user time
-            df["cpu.%iowait"].mean(),  # I/O wait time
-            df["load.plist-sz"].mean(),  # number of tasks in the task list
-            df["memory.%commit"].mean(),  # % of commits in memory
-            df["disk.%util"].mean(),  # disk utilization
-            df["disk.await"].mean()  # wait time (disk).
+            np.nan_to_num(df["cpu.%usr"].mean()),  # CPU utilization on user time
+            np.nan_to_num(df["cpu.%iowait"].mean()),  # I/O wait time
+            np.nan_to_num(df["load.plist-sz"].mean()),  # number of tasks in the task list
+            np.nan_to_num(df["memory.%commit"].mean()),  # % of commits in memory
+            np.nan_to_num(df["disk.%util"].mean()),  # disk utilization
+            np.nan_to_num(df["disk.await"].mean())  # wait time (disk).
         ]
     })
 
@@ -164,7 +100,7 @@ def _load_raw_workload(name_model: ScoutName, subdir_path: str) -> Optional[RawW
                 scout_config, scout_result = ScoutConfiguration(**data_dict), ScoutResult(**data_dict)
 
                 time_info = (scout_result.timestamp, scout_result.elapsed_time)
-                result_dict["configuration"] = scout_config.dict()
+                result_dict["configuration"] = scout_config.dict(exclude_none=True)
                 result_dict["result"] = scout_result.dict(exclude={'timestamp'})
                 result_dict["runtime"] = scout_result.elapsed_time
                 result_dict["completed"] = scout_result.completed
@@ -185,12 +121,7 @@ def _load_processed_workload(tuple_list: List[Tuple[ScoutName, str]]) -> Optiona
         if raw_workload is not None:
             raw_workloads.append(raw_workload)
 
-    re_workload: Optional[RawWorkloadModel]
-    if len(raw_workloads) == 1:
-        re_workload = raw_workloads[0]
-    else:
-        re_workload = None
-
+    re_workload: Optional[RawWorkloadModel] = RawWorkloadModel.reduce_workloads(raw_workloads)
     if re_workload is not None:
         re_workload.cost = _resolve_costs(re_workload.machine_name, re_workload.node_count, re_workload.runtime)
         re_workload.energy = _resolve_energy(re_workload.machine_name, re_workload.node_metrics)
@@ -208,7 +139,7 @@ def load_scout(dataset_name: str, **kwargs) -> List[ProcessedWorkloadModel]:
     for subdir_name in list(os.listdir(target_dir)):
         if subdir_name.startswith('.'):  # skip hidden files
             continue
-        name_model: ScoutName = ScoutName.parse_directory_name(subdir_name, machine_name_map)
+        name_model: ScoutName = ScoutName.parse_directory_name(dataset_name, subdir_name, machine_name_map)
         if name_model.machine_name not in list(machine_name_map.values()):
             continue
         workload_name_dict[name_model.workload_name] = workload_name_dict.get(name_model.workload_name, []) + \

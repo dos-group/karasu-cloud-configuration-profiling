@@ -6,6 +6,8 @@ RUN  apt-get update && apt-get install -y wget && apt-get install -y unzip
 
 RUN useradd -m karasu
 
+RUN pip3 install pip --upgrade
+
 USER karasu
 
 # set the working directory in the container
@@ -16,7 +18,8 @@ ENV PYTHONPATH "${PYTHONPATH}:/home/karasu/app"
 
 # install dependencies
 COPY --chown=karasu:karasu requirements.txt .
-RUN pip install --user -r requirements.txt
+RUN pip3 install pip --upgrade --user
+RUN pip3 install --user -r requirements.txt
 
 # Add everything else now
 COPY --chown=karasu:karasu . .
