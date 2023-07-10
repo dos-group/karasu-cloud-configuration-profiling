@@ -23,7 +23,7 @@ we use [pydantic](https://pydantic-docs.helpmanual.io/) and
 * [SciPy](https://scipy.org/) `1.7.3`, an open-source software for mathematics, science, and engineering
 
 These packages and all other required packages are specified in the `requirements.txt` and 
-can thus be conveniently installed via `pip install --user -r requirements.txt` in case a normal
+can thus be conveniently installed via `pip3 install --user -r requirements.txt` in case a normal
 installation is desired. However, we recommend the containerized approach, as described next.
 
 #### Hardware Characteristics
