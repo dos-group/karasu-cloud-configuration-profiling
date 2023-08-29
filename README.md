@@ -147,3 +147,14 @@ No time for data generation on your own? Consider extracting the `artifacts.tar.
 
 ## Questions? Something does not work or remains unclear?
 Please get in touch, we are happy to help!
+
+## How to Cite
+```
+@inproceedings{scheinert2023karasu,
+  title={Karasu: A Collaborative Approach to Efficient Cluster Configuration for Big Data Analytics},
+  author={Dominik Scheinert and Philipp Wiesner and Thorsten Wittkopp and Lauritz Thamsen and Jonathan Will and Odej Kao},
+  booktitle={{IEEE} International Performance, Computing, and Communications Conference, {IPCCC} 2023, Anaheim, CA, USA, November 17-19, 2023},
+  year={2023}
+}
+```
+You can also find a preprint [here](https://arxiv.org/abs/2308.11792).
